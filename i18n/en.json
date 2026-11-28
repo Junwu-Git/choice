@@ -899,5 +899,16 @@
   "沿用 API 配置": "Using API settings",
   "预算上下文": "Budget context",
   "知识": "Knowledge",
-  "来源": "Source"
+  "来源": "Source",
+  "分析时不读取最新一条可见消息": "Exclude the latest visible message from analysis",
+  "分析只读最新一条可见消息之前：重 roll 或改写它不会触发重算，省掉反复分析；它会在下一轮消息到来后补进边界。手动分析与合并任务同样生效。": "Analysis reads only up to the latest visible message: re-rolling or editing it no longer triggers a re-analysis, saving repeated API calls; it joins the boundary once the next message arrives. Applies to manual analysis and the merged task too.",
+  "跳过最新一楼": "Skip the latest message",
+  "已跳过最新一楼，当前没有可分析的消息": "The latest message is skipped; there is nothing to analyze yet",
+  "把边界记录也发给酒馆主生成，压住正文里的全知叙述。只约束玩家角色本人的判断与行动，不限制叙述视角；报告可能落后于最近剧情，冲突时以剧情为准。不新增请求，每轮主请求多一小段 token。": "Also send the boundary record to SillyTavern's main generation to suppress omniscient narration. It only constrains what the player character knows and does, not the narrative point of view; the report may lag behind the latest plot, so the plot wins on conflict. No extra request — just a small token increase per main request.",
+  "把认知边界也挂进酒馆主生成（正文）": "Also attach the knowledge boundary to SillyTavern's main generation (prose)",
+  "未向正文注入知识边界（未启用、报告无约束项或全部省略）": "No knowledge boundary injected into prose (disabled, no constraint entries, or all omitted)",
+  "正文条数上限": "Prose entry cap",
+  "正文注入只取未知/存疑/锁定条目，已知项交给主模型自己的上下文。": "Prose injection only takes unknown/uncertain/locked entries; known entries are left to the main model's own context.",
+  "正文字符预算": "Prose character budget",
+  "注入正文生成": "Inject into prose generation"
 }

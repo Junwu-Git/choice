@@ -32,9 +32,11 @@ import {
 } from '@/core/knowledge-report';
 import {
   commitKnowledgePatches,
+  currentAnalysisMessageCount,
   currentMessageCount,
   isKnowledgeReportStale,
   knowledgeDriftMessages,
+  knowledgeSkipLatest,
   knowledgeState,
   takeSnapshot,
 } from '@/core/knowledge-state';
@@ -80,6 +82,7 @@ async function buildAnalysisMessages(
   revision: number,
   historyStart: number,
   includeHidden: boolean,
+  excludeLatest: boolean,
 ): Promise<ChatMsg[]> {
   const gs = useGlobalSettingsStore();
   const cs = useChatSettingsStore();
@@ -129,7 +132,7 @@ async function buildAnalysisMessages(
   // 跟着提示词页联动会把分析窗口设成「恰好够写选项」——历史一长早期事实全部出窗。
   // 轮数模式含隐藏楼（includeHidden）：隐藏在酒馆里只承诺「不发给生成侧」，
   // 不承诺「剧情没发生过」——被隐藏的「谁告诉了主角什么」同样是主角的经历。
-  msgs.push(...buildChatHistory(contextRounds, true, historyStart, windowMode, includeHidden));
+  msgs.push(...buildChatHistory(contextRounds, true, historyStart, windowMode, includeHidden, excludeLatest));
 
   // depthAfter（D0-D2）在生成侧紧跟历史之后，分析侧保持同一相对位置
   if (wi?.depthAfter) msgs.push({ role: 'system', content: wi.depthAfter });
@@ -173,7 +176,13 @@ export async function analyzeKnowledgeBoundary(manual = true, rebuild = false, d
 
   const snapshot = takeSnapshot();
   if (!snapshot.messageCount) {
-    if (manual) toastr.info(t`当前聊天还没有消息，暂无可分析的内容`);
+    if (manual) {
+      toastr.info(
+        knowledgeSkipLatest() && currentMessageCount() > 0
+          ? t`已跳过最新一楼，当前没有可分析的消息`
+          : t`当前聊天还没有消息，暂无可分析的内容`,
+      );
+    }
     return false;
   }
 
@@ -191,12 +200,16 @@ export async function analyzeKnowledgeBoundary(manual = true, rebuild = false, d
   // 「主角经历过什么」，被隐藏的剧情楼照样是主角的经历。两个口径必须贯穿
   // 窗口起点、正文截尾与指纹（过期判定），否则改隐藏楼不触发重算。
   const includeHidden = windowMode === 'rounds';
+  // 「最新一楼不更新」：窗口、指纹、增量起点与过期判定共用同一个终点（analysisEnd）。
+  // 快照里的 messageCount 已经是终点，因此 resolveAnalysisHistoryStart 的
+  // 「basedOnMessage - 1」重叠语义在两种模式下天然一致。
+  const excludeLatest = knowledgeSkipLatest();
 
   // 增量窗口：只有「收到新回复」时只发上次分析之后的消息（保留一条重叠）。
   // 旧事实已经在已有表与摘要里；删除/滑动/载入更多历史，以及编辑过楼层后的下一次分析，
   // 都可能改到旧楼层，必须走完整窗口，否则被改的早期信息永远进不了判定。
   const historyStart = resolveAnalysisHistoryStart(
-    historyWindowStart(contextRounds, windowMode, includeHidden),
+    historyWindowStart(contextRounds, windowMode, includeHidden, excludeLatest),
     cs.settings.knowledge_report.based_on_message,
     snapshot.messageCount,
     delta && !rebuild,
@@ -212,6 +225,7 @@ export async function analyzeKnowledgeBoundary(manual = true, rebuild = false, d
       tableRevision,
       historyStart,
       includeHidden,
+      excludeLatest,
     );
     const raw = await callSecondaryApiWithRetry(
       messages,
@@ -301,7 +315,7 @@ function shouldSkipRefresh(delta = true): boolean {
     stale: isKnowledgeReportStale(),
     delta,
     basedOnMessage: driftBaseOfReport(),
-    messageCount: currentMessageCount(),
+    messageCount: currentAnalysisMessageCount(),
     intervalRounds: gs.settings.knowledge.auto_refresh_interval,
   });
 }

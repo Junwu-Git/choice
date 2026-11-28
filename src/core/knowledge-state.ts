@@ -11,6 +11,7 @@
 
 import { chat } from '@sillytavern/script';
 import {
+  analysisEnd,
   checkCommitGuards,
   computeChatFingerprint,
   mergeKnowledgePatch,
@@ -30,6 +31,9 @@ export const knowledgeState = reactive({ loading: false, tick: 0, fullWindowNeed
 
 export type AnalysisSnapshot = {
   chatIdentity: string;
+  /** 分析终点（默认 = 消息总数；开启「跳过最新一楼」时 = 最后一条可见楼的下标，
+   *  这条楼与其后的隐藏楼都不参与分析）。
+   *  报告 based_on_message 与增量起点都用它，面板「基于前 N 条」因此同步准确。 */
   messageCount: number;
   fingerprint: string;
   revision: number;
@@ -66,13 +70,31 @@ export function currentMessageCount(): number {
   return currentChat().length;
 }
 
+/** 「跳过最新一楼」开关（knowledge.skip_latest_message）的运行时唯一入口：
+ *  窗口、指纹、过期、间隔节流与合并判定都从这里取，任一处自己读设置都可能口径分叉。 */
+export function knowledgeSkipLatest(): boolean {
+  try {
+    return useGlobalSettingsStore().settings.knowledge.skip_latest_message;
+  } catch {
+    return false;
+  }
+}
+
+/** 当前聊天的分析终点（消息数口径）：报告 based_on_message、过期/漂移与间隔节流共用。
+ *  跳过最新一楼时终点停在最后一条可见楼之前（其后隐藏楼一并划出），增量起点随之整体前移，
+ *  不会把最新一楼当作「已分析过」的基线。 */
+export function currentAnalysisMessageCount(): number {
+  return analysisEnd(currentChat(), knowledgeSkipLatest());
+}
+
 export function takeSnapshot(): AnalysisSnapshot {
   const messages = currentChat();
+  const skipLatest = knowledgeSkipLatest();
   const report = useChatSettingsStore().settings.knowledge_report;
   return {
     chatIdentity: snapshotChatIdentity(),
-    messageCount: messages.length,
-    fingerprint: computeChatFingerprint(messages, knowledgeFingerprintScope()),
+    messageCount: analysisEnd(messages, skipLatest),
+    fingerprint: computeChatFingerprint(messages, knowledgeFingerprintScope(), skipLatest),
     revision: report.revision,
     entries: report.entries.map(e => ({ ...e, aliases: [...e.aliases], keywords: [...e.keywords] })),
     editSeq: knowledgeState.editSeq,
@@ -90,11 +112,12 @@ export function takeGuardSnapshot(): {
   revision: number;
 } {
   const messages = currentChat();
+  const skipLatest = knowledgeSkipLatest();
   const report = useChatSettingsStore().settings.knowledge_report;
   return {
     chatIdentity: snapshotChatIdentity(),
-    messageCount: messages.length,
-    fingerprint: computeChatFingerprint(messages, knowledgeFingerprintScope()),
+    messageCount: analysisEnd(messages, skipLatest),
+    fingerprint: computeChatFingerprint(messages, knowledgeFingerprintScope(), skipLatest),
     revision: report.revision,
   };
 }
@@ -121,19 +144,21 @@ export function isKnowledgeReportStale(): boolean {
     if (!report.updated_at) return true;
     if (!report.based_on_message) return true;
     const messages = currentChat();
+    const skipLatest = knowledgeSkipLatest();
     if (report.based_on_fingerprint)
-      return report.based_on_fingerprint !== computeChatFingerprint(messages, knowledgeFingerprintScope());
-    return report.based_on_message !== messages.length;
+      return report.based_on_fingerprint !== computeChatFingerprint(messages, knowledgeFingerprintScope(), skipLatest);
+    return report.based_on_message !== analysisEnd(messages, skipLatest);
   } catch {
     return false;
   }
 }
 
-/** 当前聊天相对报告新增的楼层数（面板提示用）。 */
+/** 当前聊天相对报告新增的楼层数（面板提示用）。基线是分析终点而不是消息总数：
+ *  跳过最新一楼时，最新一楼本来就「还没分析」，不能算进落后条数，否则面板永远显示过期。 */
 export function knowledgeDriftMessages(): number {
   try {
     const report = useChatSettingsStore().settings.knowledge_report;
-    return currentMessageCount() - report.based_on_message;
+    return currentAnalysisMessageCount() - report.based_on_message;
   } catch {
     return 0;
   }

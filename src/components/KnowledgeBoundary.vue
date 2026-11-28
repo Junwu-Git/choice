@@ -122,6 +122,21 @@
           <small>{{ t`轮（1 = 每轮都分析）` }}</small>
         </span>
       </label>
+      <label class="choice-toggle">
+        <input
+          v-model="gs.settings.knowledge.skip_latest_message"
+          type="checkbox"
+          :title="t`分析时不读取最新一条可见消息`"
+          @change="onSkipLatestChange"
+        />
+        <span class="choice-toggle-custom"></span>
+        <span class="choice-toggle-label">
+          <strong>{{ t`跳过最新一楼` }}</strong>
+          <small>{{
+            t`分析只读最新一条可见消息之前：重 roll 或改写它不会触发重算，省掉反复分析；它会在下一轮消息到来后补进边界。手动分析与合并任务同样生效。`
+          }}</small>
+        </span>
+      </label>
       <label
         class="choice-field choice-knowledge-interval"
         :title="
@@ -152,6 +167,20 @@
         <span class="choice-toggle-label">
           <strong>{{ t`注入选项生成` }}</strong>
           <small>{{ t`把与当前场景相关的条目发给生成选项的 AI（扩展模式与酒馆预设模式都生效）` }}</small>
+        </span>
+      </label>
+      <label class="choice-toggle">
+        <input
+          v-model="gs.settings.knowledge.inject_main_enabled"
+          type="checkbox"
+          :title="t`把认知边界也挂进酒馆主生成（正文）`"
+        />
+        <span class="choice-toggle-custom"></span>
+        <span class="choice-toggle-label">
+          <strong>{{ t`注入正文生成` }}</strong>
+          <small>{{
+            t`把边界记录也发给酒馆主生成，压住正文里的全知叙述。只约束玩家角色本人的判断与行动，不限制叙述视角；报告可能落后于最近剧情，冲突时以剧情为准。不新增请求，每轮主请求多一小段 token。`
+          }}</small>
         </span>
       </label>
       <label class="choice-toggle" :class="{ 'is-disabled': !gs.settings.knowledge.auto_analyze }">
@@ -209,6 +238,34 @@
         </label>
       </div>
       <small class="choice-field-hint">{{ t`长聊可调高条数；上下文较小的模型可调低字符预算。` }}</small>
+      <template v-if="gs.settings.knowledge.inject_main_enabled">
+        <small class="choice-field-hint">{{ t`正文注入只取未知/存疑/锁定条目，已知项交给主模型自己的上下文。` }}</small>
+        <div class="choice-knowledge-budget">
+          <label class="choice-field">
+            <span>{{ t`正文条数上限` }}</span>
+            <input
+              v-model.number="mainInjectMaxEntries"
+              class="choice-input choice-input-w-md"
+              type="number"
+              min="1"
+              max="60"
+              @blur="clampMainBudget"
+            />
+          </label>
+          <label class="choice-field">
+            <span>{{ t`正文字符预算` }}</span>
+            <input
+              v-model.number="mainInjectCharBudget"
+              class="choice-input choice-input-w-lg"
+              type="number"
+              min="300"
+              max="8000"
+              step="100"
+              @blur="clampMainBudget"
+            />
+          </label>
+        </div>
+      </template>
     </ChoiceSectionCard>
 
     <!-- 报告表：有数据才显示，空态单独给邀请 -->
@@ -598,6 +655,12 @@ const clampInterval = () => {
   k.auto_refresh_interval = Math.min(100, Math.max(1, Math.round(k.auto_refresh_interval)));
 };
 
+/** 切换「跳过最新一楼」会同时改变分析终点与指纹口径：已有报告是不是过期必须立刻重算。
+ *  设置变更不会让 computed 自己失效（聊天数组也不是响应式的），用 tick 强制刷新提示。 */
+const onSkipLatestChange = () => {
+  knowledgeState.tick += 1;
+};
+
 /** 分析上下文轮数（仅 rounds 模式生效）：钳制口径与提示词页一致——0/负数兜底为 1
  *  （0 并非「不限」，visible_only 模式才是「不限」）。 */
 const knowledgeContextRounds = computed({
@@ -620,6 +683,22 @@ const injectCharBudget = computed({
   },
 });
 
+/** 正文注入的独立预算：主请求每轮都发，默认比选项侧保守（12 条 / 1200 字）。 */
+const mainInjectMaxEntries = computed({
+  get: () => gs.settings.knowledge.inject_main_max_entries,
+  set: (v: number) => {
+    if (Number.isFinite(v)) gs.settings.knowledge.inject_main_max_entries = Math.min(60, Math.max(1, Math.round(v)));
+  },
+});
+
+const mainInjectCharBudget = computed({
+  get: () => gs.settings.knowledge.inject_main_char_budget,
+  set: (v: number) => {
+    if (Number.isFinite(v))
+      gs.settings.knowledge.inject_main_char_budget = Math.min(8000, Math.max(300, Math.round(v)));
+  },
+});
+
 /** 输入框失焦再钳一次：v-model.number 在清空时会给空串，不能让设置落成 NaN */
 const clampBudget = () => {
   const k = gs.settings.knowledge;
@@ -627,6 +706,14 @@ const clampBudget = () => {
   if (!Number.isFinite(k.inject_char_budget)) k.inject_char_budget = 2500;
   k.inject_max_entries = Math.min(60, Math.max(1, Math.round(k.inject_max_entries)));
   k.inject_char_budget = Math.min(8000, Math.max(300, Math.round(k.inject_char_budget)));
+};
+
+const clampMainBudget = () => {
+  const k = gs.settings.knowledge;
+  if (!Number.isFinite(k.inject_main_max_entries)) k.inject_main_max_entries = 12;
+  if (!Number.isFinite(k.inject_main_char_budget)) k.inject_main_char_budget = 1200;
+  k.inject_main_max_entries = Math.min(60, Math.max(1, Math.round(k.inject_main_max_entries)));
+  k.inject_main_char_budget = Math.min(8000, Math.max(300, Math.round(k.inject_main_char_budget)));
 };
 
 const existingTopics = computed(() =>

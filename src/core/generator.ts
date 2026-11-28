@@ -33,7 +33,9 @@ import {
 } from '@/core/knowledge-injection';
 import {
   commitKnowledgePatches,
+  currentAnalysisMessageCount,
   isKnowledgeReportStale,
+  knowledgeSkipLatest,
   knowledgeState,
   snapshotChatIdentity,
   takeSnapshot,
@@ -47,7 +49,12 @@ import {
   rewriteTagContractOnly,
   stripMergedKnowledge,
 } from '@/core/knowledge-task';
-import { renderExistingTable, computeChatFingerprint, shouldAutoAnalyzeNow } from '@/core/knowledge-report';
+import {
+  analysisEnd,
+  renderExistingTable,
+  computeChatFingerprint,
+  shouldAutoAnalyzeNow,
+} from '@/core/knowledge-report';
 import { waitForHostIdle } from '@/core/host-generation';
 import { calcRegexDepth } from '@/core/history-window';
 import { appendRuntimeLineTo } from '@/core/runtime-line';
@@ -573,13 +580,24 @@ export const buildPresetModeMessages = async (
  * includeHidden=true（知识分析轮数模式专用）：隐藏楼也算剧情经历——酒馆的「隐藏」
  * 只承诺「不发给生成侧」，不承诺「剧情没发生过」；边界判定恰恰关心主角经历过什么。
  * 选项生成不得传 true（与主生成 coreChat 同口径）。
+ * excludeLatest=true（知识分析「跳过最新一楼」专用）：窗口止于最后一条可见楼之前，最新
+ * 可见楼（含其后的隐藏楼）视为未定稿（可能被重 roll 改写）。与指纹/过期判定共用
+ * analysisEnd 的终点口径。
  */
-export const historyWindowStart = (contextRounds: number, mode?: ContextMode, includeHidden = false): number => {
+export const historyWindowStart = (
+  contextRounds: number,
+  mode?: ContextMode,
+  includeHidden = false,
+  excludeLatest = false,
+): number => {
   const ctx = window.SillyTavern?.getContext?.();
   const chatArr: any[] = ctx?.chat ?? [];
   const gs = useGlobalSettingsStore();
   const windowMode = mode ?? gs.settings.prompt_rules.context_mode;
-  const pool = includeHidden ? chatArr : chatArr.filter((m: any) => !m.is_system);
+  // 先按 analysisEnd 截到「最后一条可见楼之前」（跳过最新一楼，含其后的隐藏楼），
+  // 再做可见性过滤与轮数截尾；与 buildChatHistory 共用同一个终点。
+  const considered = chatArr.slice(0, analysisEnd(chatArr, excludeLatest));
+  const pool = includeHidden ? considered : considered.filter((m: any) => !m.is_system);
   const msgs = windowMode === 'rounds' && contextRounds > 0 ? pool.slice(-contextRounds * 2) : pool;
   if (!msgs.length) return -1;
   return chatArr.indexOf(msgs[0]);
@@ -598,6 +616,9 @@ export const historyWindowStart = (contextRounds: number, mode?: ContextMode, in
  * includeHidden=true（知识分析轮数模式专用）：隐藏楼也算剧情经历，不再被剔除——
  * 但酒馆正则的 depth 以「可见聊天」为基准，隐藏楼的 pos 仍按可见序编号，否则
  * minDepth/maxDepth 规则在两个链路切在不同楼层。选项生成不得传 true。
+ * excludeLatest=true（知识分析「跳过最新一楼」专用）：正文止于最后一条可见楼之前，最新
+ * 可见楼（含其后的隐藏楼）不发给分析模型；depth 仍按全量可见楼计算（与主生成同口径，
+ * 同一楼层的 depth 不因分析截尾而漂移）。
  */
 export const buildChatHistory = (
   contextRounds: number,
@@ -605,6 +626,7 @@ export const buildChatHistory = (
   startRawIndex = 0,
   mode?: ContextMode,
   includeHidden = false,
+  excludeLatest = false,
 ): ChatMsg[] => {
   const ctx = window.SillyTavern?.getContext?.();
   const chatArr: any[] = ctx?.chat ?? [];
@@ -618,12 +640,17 @@ export const buildChatHistory = (
   // 带原始下标是为了增量分析能在截尾后继续前移起点（不能先 slice 再 indexOf，重复文本会错位）。
   // pos = 该消息在「全部可见消息」中的位置：酒馆正则的 depth 以整段可见聊天为基准
   // （script.js:4445），轮数模式截尾后仍按全量算，才与主生成一致（见 history-window.ts）
+  // excludeLatest 的截尾发生在轮数截尾之前：先划掉最新可见楼及其后的隐藏楼，再取
+  // 最后 N*2 条——否则窗口会少一条（相当于轮数模式悄悄变短）。
+  const end = analysisEnd(chatArr, excludeLatest);
   let visiblePos = 0;
   const visible = chatArr
     .map((m: any, index: number) => ({ m, index }))
+    .filter(x => x.index < end)
     .filter(x => includeHidden || !x.m.is_system)
     .map(x => ({ ...x, pos: x.m.is_system ? -1 : visiblePos++ }));
-  // depth 基准 = 全部可见楼数（不含 includeHidden 带入的隐藏楼），与酒馆主生成一致
+  // depth 基准 = 全部可见楼数（不含 includeHidden 带入的隐藏楼），与酒馆主生成一致；
+  // 跳过的只是末尾，前面楼层的 pos 不变，所以分析窗口里的 depth 与主生成完全相同。
   const visibleCount = chatArr.filter((m: any) => !m.is_system).length;
   const picked = windowMode === 'rounds' && contextRounds > 0 ? visible.slice(-contextRounds * 2) : visible;
   const pickedRaw = picked.filter(x => x.index >= startRawIndex);
@@ -1251,7 +1278,9 @@ export async function generateOptions(_target: GenerateTarget): Promise<ChoiceGe
       knowledgeStale &&
       shouldAutoAnalyzeNow(
         cs.settings.knowledge_report.based_on_message,
-        chat.length,
+        // 与分析终点同口径（跳过最新一楼时终点停在最后一条可见楼之前）：否则合并判定
+        // 的 drift 会多算被跳过的楼层，间隔节流提前触发。
+        currentAnalysisMessageCount(),
         gs.settings.knowledge.auto_refresh_interval,
         false,
       );
@@ -1308,8 +1337,10 @@ export async function generateOptions(_target: GenerateTarget): Promise<ChoiceGe
         sceneText: buildSceneText(chat as unknown as StChatMessage[], 4),
         maxEntries: gs.settings.knowledge.inject_max_entries,
         charBudget: gs.settings.knowledge.inject_char_budget,
-        // 报告落后于当前聊天时说明一句：旧结论仍作约束，但与当前场景冲突时以场景为准
-        stale: knowledgeStale,
+        // 报告落后于当前聊天时说明一句：旧结论仍作约束，但与当前场景冲突时以场景为准。
+        // 「跳过最新一楼」按设计就落后最新一楼（指纹口径不算 stale），注入侧仍须带这句，
+        // 否则最新一楼刚揭晓的事实会被旧表里的 unknown 压回去。
+        stale: knowledgeStale || knowledgeSkipLatest(),
       });
       if (injection.block) {
         injectKnowledgeBlock(messages, substituteParams(injection.block), taskUser);
@@ -1366,6 +1397,9 @@ export async function generateOptions(_target: GenerateTarget): Promise<ChoiceGe
           buildMergedKnowledgeTask({
             existingTable: renderExistingTable(report.entries, tableRevision),
             revision: tableRevision,
+            // 合并请求仍会读到最新一楼（同一次请求还要出选项），靠任务指令把它排除在
+            // 边界更新之外——与独立分析截尾窗口同一语义。
+            skipLatest: knowledgeSkipLatest(),
           }),
         ),
       );
