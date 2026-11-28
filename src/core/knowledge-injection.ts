@@ -20,6 +20,15 @@ const STATUS_HEADER: Record<KnowledgeStatus, string> = {
   unknown: '【未知】不得作为行动依据，只能通过可见钩子触发（看见异样、听见动静、被当面告知）',
 };
 
+/** 正文用途（酒馆主生成）的分组标题：用「{{user}}」而不是「候选」，并明确
+ *  「不限制叙述视角」——否则主模型容易把「他人的内心对 {{user}} 未知」误读成
+ *  「不许写他人内心」，把正文写钝。 */
+const PROSE_STATUS_HEADER: Record<KnowledgeStatus, string> = {
+  known: '【已知】{{user}} 已经知道，可以正常作为剧情依据',
+  uncertain: '【存疑】{{user}} 只是怀疑或听过传闻，正文只能表现为试探、求证',
+  unknown: '【未知】{{user}} 还没有获得，正文不得把它写成已知，也不得让其主动说出、认出或利用',
+};
+
 /** 渲染分组顺序：已知 → 存疑 → 未知，未知放最后，模型读到时离任务指令最近，约束更强。
  *  注意这与「入选顺序」不是一回事——入选顺序见 renderKnowledgeInjectionDetailed 里的
  *  locked → unknown → uncertain → knownHit → knownRest（约束力强的先占预算）。 */
@@ -65,6 +74,13 @@ type RenderOptions = {
   /** 报告是否已落后于当前聊天：注入头部需要说明「这是上一次分析的结论」，
    *  否则模型会把旧结论当成当前事实（旧表里的 known 可能已被新剧情推翻）。 */
   stale?: boolean;
+  /** 注入用途：options = 选项生成（默认，约束候选动作）；prose = 酒馆主生成正文
+   *  （只约束 {{user}} 的判断与行动，不限制叙述视角）。 */
+  purpose?: 'options' | 'prose';
+  /** 是否注入非锁定的已知条目。选项用途需要（告诉模型哪些可以正常用）；
+   *  正文用途只看约束项，已知项交给主模型自己的上下文，避免每轮主请求被已知列表吃预算。
+   *  锁定条目不受此开关影响——用户锁定就是要求它一直在场。 */
+  includeKnown?: boolean;
 };
 
 /** 本轮是否需要独立注入知识边界块。
@@ -85,7 +101,7 @@ export function shouldInjectKnowledge(injectEnabled: boolean, knowledgeMerge: bo
  *  主题本身已经陈述了事实（「富川家住高档住宅区」），依据对生成侧没有约束力。
  *  存疑/未知绝不可降级：它们的约束句就是唯一有价值的部分，省掉会变成误导。
  *  档位刻意不渲染：它是预算调度参数，写进注入只会引发元推理。 */
-function formatLine(e: KnowledgeReportEntry, compact = false): string {
+function formatLine(e: KnowledgeReportEntry, compact = false, purpose: 'options' | 'prose' = 'options'): string {
   if (compact) return `- ${escapePromptText(e.topic)}`;
   const parts: string[] = [];
   if (e.basis) parts.push(`依据：${escapePromptText(e.basis)}`);
@@ -95,9 +111,15 @@ function formatLine(e: KnowledgeReportEntry, compact = false): string {
   if (e.status !== 'known') {
     // 约束语来自模型回传，必须转义：带换行会把一行拆成两行，带闭合标签能提前
     // 关掉注入块——与主题同源的提示词注入面
-    parts.push(
-      `约束：${escapePromptText(e.impact || (e.status === 'uncertain' ? '只能写成试探/怀疑' : '不得作为行动依据'))}`,
-    );
+    const fallback =
+      purpose === 'prose'
+        ? e.status === 'uncertain'
+          ? '只能写成试探、怀疑或求证'
+          : '不得写成已知，不得主动说出、认出或利用'
+        : e.status === 'uncertain'
+          ? '只能写成试探/怀疑'
+          : '不得作为行动依据';
+    parts.push(`约束：${escapePromptText(e.impact || fallback)}`);
   }
   return `- ${escapePromptText(e.topic)}${parts.length ? `｜${parts.join('；')}` : ''}`;
 }
@@ -133,7 +155,12 @@ export function renderKnowledgeInjectionDetailed(
   opts: RenderOptions = {},
 ): KnowledgeInjectionResult {
   const active = (report.entries ?? []).filter(e => !RETIRED_SKIP(e));
-  if (!active.length) return { block: '', chosen: [], omitted: 0, usedChars: 0, total: 0 };
+  const prose = opts.purpose === 'prose';
+  // 正文注入只取约束项（锁定 / 未知 / 存疑）：已知项交给主模型自己的上下文，
+  // 否则每轮主请求都会被已知列表吃掉一截预算。options 用途保持原行为。
+  const includeKnown = opts.includeKnown !== false;
+  const candidates = includeKnown ? active : active.filter(e => e.locked || e.status !== 'known');
+  if (!candidates.length) return { block: '', chosen: [], omitted: 0, usedChars: 0, total: 0 };
 
   const maxEntries = Math.max(1, Math.floor(opts.maxEntries ?? MAX_INJECT_ENTRIES));
   const charBudget = Math.max(200, Math.floor(opts.charBudget ?? INJECT_CHAR_BUDGET));
@@ -142,9 +169,9 @@ export function renderKnowledgeInjectionDetailed(
   // 「最新楼层」以条目自报的 updated_at_message 为基准，不读聊天数组：
   // 本模块的入参只有报告与场景文本，注入逻辑必须保持纯函数。
   // 效果等价——报告里最大的 updated_at_message 就是最后一轮分析看到的楼层数。
-  const latestMessage = active.reduce((max, e) => Math.max(max, e.updated_at_message), 0);
+  const latestMessage = candidates.reduce((max, e) => Math.max(max, e.updated_at_message), 0);
 
-  const scored = active.map(e => ({ entry: e, hits: sceneHits(e, sceneNorm) }));
+  const scored = candidates.map(e => ({ entry: e, hits: sceneHits(e, sceneNorm) }));
   // 命中数只算一次：下面配额判断还要用，重复调用会把每条检索词重新归一化/扫描一遍场景。
   const hitsById = new Map(scored.map(s => [s.entry.id, s.hits]));
   const byLockedStatus = (a: { entry: KnowledgeReportEntry }, b: { entry: KnowledgeReportEntry }) =>
@@ -160,16 +187,21 @@ export function renderKnowledgeInjectionDetailed(
   const locked = scored.filter(s => s.entry.locked).sort((a, b) => byLockedStatus(a, b) || byScore(a, b));
   const unknown = scored.filter(s => !s.entry.locked && s.entry.status === 'unknown').sort(byScore);
   const uncertain = scored.filter(s => !s.entry.locked && s.entry.status === 'uncertain').sort(byScore);
-  const knownHit = scored
-    .filter(s => !s.entry.locked && s.entry.status === 'known' && s.hits > 0)
-    .sort((a, b) => byScore(a, b) || b.hits - a.hits);
-  const knownRest = scored.filter(s => !s.entry.locked && s.entry.status === 'known' && s.hits === 0).sort(byScore);
+  const knownHit = includeKnown
+    ? scored
+        .filter(s => !s.entry.locked && s.entry.status === 'known' && s.hits > 0)
+        .sort((a, b) => byScore(a, b) || b.hits - a.hits)
+    : [];
+  const knownRest = includeKnown
+    ? scored.filter(s => !s.entry.locked && s.entry.status === 'known' && s.hits === 0).sort(byScore)
+    : [];
 
   const ordered = [...locked, ...unknown, ...uncertain, ...knownHit, ...knownRest].map(s => s.entry);
 
   // 头部两行 + 分组标题 + 尾部省略说明的固定开销先扣掉：不扣会让实际注入超出用户设的预算
-  // （每个分组标题约 30 字，三个分组就是 90 字，长聊里这部分不可忽略）
-  const HEADER_RESERVE = 120;
+  // （每个分组标题约 30 字，三个分组就是 90 字，长聊里这部分不可忽略）。
+  // 正文头部多一段「叙述视角不受限」的说明，预留得更宽。
+  const HEADER_RESERVE = prose ? 240 : 120;
   const bodyBudget = Math.max(0, charBudget - HEADER_RESERVE);
 
   // known 未命中场景的条目配额：只在「有场景文本」时生效。没有场景文本时所有 known 的
@@ -199,7 +231,7 @@ export function renderKnowledgeInjectionDetailed(
       omitted++;
       continue;
     }
-    const fullLen = formatLine(e).length + 1;
+    const fullLen = formatLine(e, false, opts.purpose).length + 1;
     if (used + fullLen <= bodyBudget) {
       used += fullLen;
       chosen.push(e);
@@ -210,7 +242,7 @@ export function renderKnowledgeInjectionDetailed(
     // 依据对生成侧没有约束力。存疑/未知/锁定不可降级：约束句是它们的全部价值，
     // 省掉会变成「模型以为可以随便用」的误导。
     if (e.status === 'known' && !e.locked) {
-      const compactLen = formatLine(e, true).length + 1;
+      const compactLen = formatLine(e, true, opts.purpose).length + 1;
       if (used + compactLen <= bodyBudget) {
         used += compactLen;
         compactIds.add(e.id);
@@ -223,29 +255,32 @@ export function renderKnowledgeInjectionDetailed(
   }
   if (!chosen.length) {
     // 一条都放不下时不能静默返回空：模型会以为没有知识边界约束，反而更容易写出
-    // 全知候选。只发头部与省略数量，不泄漏任何条目内容。
+    // 全知内容。只发头部与省略数量，不泄漏任何条目内容。
     const block = [
       '<knowledge_boundary_report>',
-      '以下是针对 {{user}}（仅玩家角色本人）的知识边界分析，生成候选时必须遵守：',
+      ...headerLines(prose),
       ...staleNotice(opts.stale),
-      `（共 ${active.length} 项，本次因篇幅限制未注入具体条目；仍须遵守「不知道的信息不得作为行动依据」）`,
+      `（共 ${candidates.length} 项，本次因篇幅限制未注入具体条目；仍须遵守「${
+        prose ? '{{user}} 没有获得的信息不得写成已知' : '不知道的信息不得作为行动依据'
+      }」）`,
       '</knowledge_boundary_report>',
     ].join('\n');
-    return { block, chosen, omitted, usedChars: 0, total: active.length };
+    return { block, chosen, omitted, usedChars: 0, total: candidates.length };
   }
 
   // 分组渲染保持状态组顺序；组内沿用 chosen 的既有次序（已按分数排好），
   // 精简标记按 id 查表，保证渲染形态与预算计算时一致。
+  const statusHeader = prose ? PROSE_STATUS_HEADER : STATUS_HEADER;
   const sections: string[] = [];
   for (const status of STATUS_ORDER) {
-    const lines = chosen.filter(e => e.status === status).map(e => formatLine(e, compactIds.has(e.id)));
-    if (lines.length) sections.push(`${STATUS_HEADER[status]}\n${lines.join('\n')}`);
+    const lines = chosen.filter(e => e.status === status).map(e => formatLine(e, compactIds.has(e.id), opts.purpose));
+    if (lines.length) sections.push(`${statusHeader[status]}\n${lines.join('\n')}`);
   }
 
-  const total = active.length;
+  const total = candidates.length;
   const block = [
     '<knowledge_boundary_report>',
-    '以下是针对 {{user}}（仅玩家角色本人）的知识边界分析，生成候选时必须遵守：',
+    ...headerLines(prose),
     ...staleNotice(opts.stale),
     ...sections,
     total > chosen.length ? `（共 ${total} 项，另有 ${omitted} 项未注入）` : '',
@@ -254,6 +289,33 @@ export function renderKnowledgeInjectionDetailed(
     .filter(Boolean)
     .join('\n');
   return { block, chosen, omitted, usedChars: used, total };
+}
+
+/** 注入头部：选项与正文两套语义。
+ *  - options：报告是「生成候选时必须遵守」的约束；
+ *  - prose：报告只约束 {{user}} 的判断与行动，明确不限制叙述视角，否则主模型会把
+ *    「他人的内心对 {{user}} 未知」误读成「不许写他人内心」，把角色写成复读机。 */
+function headerLines(prose: boolean): string[] {
+  if (!prose) return ['以下是针对 {{user}}（仅玩家角色本人）的知识边界分析，生成候选时必须遵守：'];
+  return [
+    '以下是针对 {{user}}（仅玩家角色本人）的认知边界记录，用来避免正文把 {{user}} 没有获得的信息写成已知。',
+    '约束只作用于 {{user}} 的判断与行动：未知项不得当作已知，不得主动说出、认出或利用；存疑项只能表现为试探、怀疑或求证。其他角色可以有自己的秘密与内心，叙述视角不受此限；表中未列出的信息按正常剧情处理。',
+  ];
+}
+
+/** 正文生成（酒馆主生成）用的注入块：只取约束项、正文口径的头与状态说明，
+ *  并始终带「可能落后于最近剧情」的提示——主请求发生在分析之后，且「跳过最新一楼」
+ *  时报告按设计滞后一楼，不提示会让模型把旧结论当铁律。 */
+export function renderKnowledgeMainInjection(
+  report: KnowledgeReport,
+  opts: Omit<RenderOptions, 'purpose' | 'includeKnown' | 'stale'> = {},
+): KnowledgeInjectionResult {
+  return renderKnowledgeInjectionDetailed(report, {
+    ...opts,
+    purpose: 'prose',
+    includeKnown: false,
+    stale: true,
+  });
 }
 
 /** 报告过期时的提示行：说明这是上一次分析的结论，与当前场景冲突时以当前场景为准。

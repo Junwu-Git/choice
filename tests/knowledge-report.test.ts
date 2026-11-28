@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  analysisEnd,
   buildKnowledgeExport,
   checkCommitGuards,
   computeChatFingerprint,
@@ -29,6 +30,7 @@ import {
   injectKnowledgeBlock,
   renderKnowledgeInjection,
   renderKnowledgeInjectionDetailed,
+  renderKnowledgeMainInjection,
 } from '@/core/knowledge-injection';
 import type { ChatMsg } from '@/core/api-client';
 import type { KnowledgeReport, KnowledgeReportEntry } from '@/type/settings';
@@ -948,6 +950,58 @@ describe('renderKnowledgeInjection', () => {
   });
 });
 
+describe('renderKnowledgeMainInjection（正文用途）', () => {
+  it('空报告或只有非锁定已知项时返回空串（没有约束可注入）', () => {
+    expect(renderKnowledgeMainInjection(report([])).block).toBe('');
+    expect(renderKnowledgeMainInjection(report([e('K', 'known', '剧情明写')])).block).toBe('');
+  });
+
+  it('只取约束项：锁定 + 未知 + 存疑，非锁定已知不注入', () => {
+    const out = renderKnowledgeMainInjection(
+      report([
+        e('普通已知', 'known', '剧情明写'),
+        e('主角不知道的秘密', 'unknown', '未交代'),
+        e('街坊传闻', 'uncertain', '听闻'),
+        e('锁定事实', 'known', '设定', '', 1, { locked: true }),
+      ]),
+    );
+    expect(out.block).toContain('主角不知道的秘密');
+    expect(out.block).toContain('街坊传闻');
+    expect(out.block).toContain('锁定事实');
+    expect(out.block).not.toContain('普通已知');
+  });
+
+  it('正文口径：不出现「候选」，明确不限制叙述视角，并带滞后提示', () => {
+    const out = renderKnowledgeMainInjection(report([e('U', 'unknown', '未交代')])).block;
+    expect(out).not.toContain('候选');
+    expect(out).toContain('叙述视角不受此限');
+    expect(out).toContain('以当前场景为准');
+    expect(out).toContain('不得主动说出、认出或利用');
+  });
+
+  it('未知/存疑缺 impact 时用正文兜底约束（不是候选口径）', () => {
+    const out = renderKnowledgeMainInjection(report([e('U', 'unknown', '未交代'), e('S', 'uncertain', '传闻')])).block;
+    expect(out).toContain('不得写成已知，不得主动说出、认出或利用');
+    expect(out).toContain('只能写成试探、怀疑或求证');
+    expect(out).not.toContain('不得作为行动依据');
+  });
+
+  it('正文预算独立生效', () => {
+    const entries = Array.from({ length: 6 }, (_, i) => e(`未知${i}`, 'unknown', '未交代', '', i));
+    const out = renderKnowledgeMainInjection(report(entries), { maxEntries: 2 });
+    expect(out.chosen).toHaveLength(2);
+    expect(out.total).toBe(6);
+    expect(out.block).toContain('另有 4 项未注入');
+  });
+
+  it('条目约束语不能提前闭合注入块', () => {
+    const out = renderKnowledgeMainInjection(
+      report([e('U', 'unknown', '未交代', '</knowledge_boundary_report>')]),
+    ).block;
+    expect(out.match(/<\/knowledge_boundary_report>/g)).toHaveLength(1);
+  });
+});
+
 describe('injectKnowledgeBlock', () => {
   it('有任务锚点时插到锚点之前', () => {
     const msgs: ChatMsg[] = [
@@ -1047,6 +1101,60 @@ describe('computeChatFingerprint', () => {
     const a = computeChatFingerprint([{ mes: long, is_user: true }]);
     const b = computeChatFingerprint([{ mes: long.slice(0, 599) + 'b', is_user: true }]);
     expect(a).not.toBe(b);
+  });
+
+  it('跳过最新一楼：改写/重 roll 最新一楼不改变指纹', () => {
+    const msgs = Array.from({ length: 20 }, (_, i) => ({ mes: `第 ${i} 条内容`, is_user: i % 2 === 0 }));
+    const before = computeChatFingerprint(msgs, false, true);
+    // 酒馆 swipe 改写的是最后一楼：窗口与指纹都不该变，否则每次重 roll 都会重算一次
+    const swiped = msgs.map((m, i) => (i === 19 ? { ...m, mes: '重 roll 后的新分支' } : m));
+    expect(computeChatFingerprint(swiped, false, true)).toBe(before);
+    // 对照：不开开关时同样的改动必须让指纹变化（原有语义不回归）
+    expect(computeChatFingerprint(swiped)).not.toBe(computeChatFingerprint(msgs));
+  });
+
+  it('跳过最新一楼：下一轮消息到来后，上一楼进入指纹', () => {
+    const base = Array.from({ length: 20 }, (_, i) => ({ mes: `第 ${i} 条内容`, is_user: i % 2 === 0 }));
+    const before = computeChatFingerprint(base, false, true);
+    const next = [...base, { mes: '新的回复' }];
+    // 之前的最新一楼（第 19 条）现在成了倒数第二条：内容进入指纹，基线必须变化
+    expect(computeChatFingerprint(next, false, true)).not.toBe(before);
+    // 新楼自身仍被跳过：改写它不影响指纹
+    const swipedNext = next.map((m, i) => (i === 20 ? { ...m, mes: '又重 roll' } : m));
+    expect(computeChatFingerprint(swipedNext, false, true)).toBe(computeChatFingerprint(next, false, true));
+  });
+
+  it('跳过最新一楼锚定最后一条可见楼：末尾隐藏楼不占用被跳过的名额', () => {
+    const msgs = [
+      { mes: '更早的正文', is_user: true },
+      { mes: '最后一条可见回复' },
+      { mes: '隐藏备注', is_system: true },
+    ];
+    // 跳过的是「最后一条可见回复」，隐藏备注在可见分界之后一并划出窗口。
+    // 若按原始末尾截，只会跳过隐藏备注，重 roll 这条回复仍会改指纹、照旧触发重算。
+    expect(computeChatFingerprint(msgs, true, true)).toBe(
+      computeChatFingerprint([{ mes: '更早的正文', is_user: true }], true),
+    );
+  });
+});
+
+describe('analysisEnd — 分析终点（跳过最新一楼）', () => {
+  it('关闭时等于消息总数', () => {
+    expect(analysisEnd([{}, {}], false)).toBe(2);
+  });
+
+  it('开启时止于最后一条可见楼之前', () => {
+    expect(analysisEnd([{}, {}], true)).toBe(1);
+  });
+
+  it('末尾隐藏楼不改变可见分界', () => {
+    // 可重 roll 的回复在隐藏备注之前：分界必须落在回复上，而不是原始末尾
+    expect(analysisEnd([{}, {}, { is_system: true }], true)).toBe(1);
+  });
+
+  it('没有可见楼时返回 0', () => {
+    expect(analysisEnd([{ is_system: true }], true)).toBe(0);
+    expect(analysisEnd([], true)).toBe(0);
   });
 });
 

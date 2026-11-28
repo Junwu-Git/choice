@@ -5,6 +5,7 @@ import { initPanelMount } from '@/core/panel-mount';
 import { initWandMenu } from '@/core/wand-menu';
 import { resetWICache } from '@/core/generator';
 import { syncDiceContractPrompt, clearPendingTurn, flushPendingTurnMarker } from '@/core/dice-contract';
+import { syncKnowledgeMainPrompt } from '@/core/knowledge-main-inject';
 import { pinia } from '@/pinia';
 import { useCharacterSettingsStore } from '@/store/character-settings';
 import { useChatSettingsStore } from '@/store/chat-settings';
@@ -68,6 +69,26 @@ $(() => {
     eventSource.on(event_types.MESSAGE_SENT, (chatId: number) => flushPendingTurnMarker(chatId));
   });
 
+  // 知识边界正文注入：报告是聊天级 reactive 数据，分析落库与手动编辑都会触发
+  // deep watch；切聊天由 CHAT_CHANGED 的 store reload 触发，那里再显式同步一次，
+  // 避免 reload 与 watcher 之间的一瞬窗口把旧报告挂进新聊天。
+  step('知识边界正文注入', () => {
+    const gs = useGlobalSettingsStore();
+    const cs = useChatSettingsStore();
+    syncKnowledgeMainPrompt();
+    watch(
+      () => [
+        gs.settings.knowledge.enabled,
+        gs.settings.knowledge.inject_main_enabled,
+        gs.settings.knowledge.inject_main_max_entries,
+        gs.settings.knowledge.inject_main_char_budget,
+        cs.settings.knowledge_report,
+      ],
+      () => syncKnowledgeMainPrompt(),
+      { deep: true },
+    );
+  });
+
   try {
     eventSource.on(event_types.CHAT_CHANGED, () => {
       try {
@@ -75,6 +96,8 @@ $(() => {
         useChatSettingsStore().reload();
         // 换聊天清空挂起判定：判定归属旧聊天的回合，跨聊天误挂会污染新聊天首楼
         clearPendingTurn();
+        // store 已同步到新聊天，正文注入跟着切到新报告（旧槽内容必须立刻换掉）
+        syncKnowledgeMainPrompt();
       } catch (error) {
         console.error('[Choice] store reload on CHAT_CHANGED failed', error);
       }

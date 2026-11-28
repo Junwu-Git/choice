@@ -1268,10 +1268,28 @@ export const KnowledgeSettings = z
     context_mode: ContextMode.default('visible_only'),
     /** rounds 模式下分析读取的轮数；visible_only 模式下忽略 */
     context_rounds: z.number().min(0).default(10).catch(10),
+    /**
+     * 分析时跳过最新一条可见消息（「最新一楼不更新」）：窗口/指纹/过期判定都止于
+     * 最后一条可见消息之前，
+     * 重 roll 或改写最新一楼不触发重算，等下一轮消息到来后才把它补进边界。
+     * 给经常重 roll 的玩家省掉「每滑一次就分析一次」。老档缺字段由 default(false) 补齐，
+     * 升级零变化，无需 bump schema_version。
+     */
+    skip_latest_message: z.boolean().default(false),
     inject_enabled: z.boolean().default(true),
+    /**
+     * 把知识边界也注入酒馆主生成（角色回复的正文）：压住正文里的全知叙述。
+     * 只约束 {{user}} 的判断与行动，不限制叙述视角；不新增请求，只是主请求多一段输入。
+     * 默认关（每轮主请求都会多花一段 token）。老档缺字段由 default(false) 补齐，
+     * 无需 bump schema_version。
+     */
+    inject_main_enabled: z.boolean().default(false),
     merge_with_generation: z.boolean().default(false),
     inject_max_entries: z.number().int().min(1).max(60).default(24).catch(24),
     inject_char_budget: z.number().int().min(300).max(8000).default(2500).catch(2500),
+    /** 正文注入的独立预算：主请求比选项请求更频繁，默认比选项侧更保守 */
+    inject_main_max_entries: z.number().int().min(1).max(60).default(12).catch(12),
+    inject_main_char_budget: z.number().int().min(300).max(8000).default(1200).catch(1200),
   })
   .prefault({});
 export type KnowledgeSettings = z.infer<typeof KnowledgeSettings>;

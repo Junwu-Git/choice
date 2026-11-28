@@ -1268,14 +1268,33 @@ const FINGERPRINT_TAIL = 12;
 const FINGERPRINT_EARLY_STEP = 8;
 const FINGERPRINT_EARLY_SNIPPET = 80;
 
+/** 分析窗口的终点（原始消息数口径，即「分析基于前 N 条」的 N）。
+ *  `skipLatest` = 「最新一楼不更新」：终点前移到**最后一条可见楼**，这条楼与它之后的
+ *  隐藏楼（系统备注 / 扩展注入）一并划出窗口——重 roll 改的正是这条可见回复。
+ *  不能简单按原始末尾减一：不少聊天结尾是隐藏楼，真正可重 roll 的回复在它前面，
+ *  按末尾截会跳过隐藏楼、却把回复留在窗口里，重 roll 照旧触发重算。
+ *  窗口起点/正文截尾、内容指纹、过期判定、自动重跑间隔必须共用这一个终点——
+ *  只改其中一处会出现「窗口没变但指纹变了」（重 roll 仍触发重算）或相反的假新鲜。 */
+export function analysisEnd(messages: Array<{ is_system?: boolean }>, skipLatest: boolean): number {
+  if (!skipLatest) return messages.length;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (!messages[i].is_system) return i;
+  }
+  return 0;
+}
+
 export function computeChatFingerprint(
   messages: Array<{ mes?: unknown; is_system?: boolean; is_user?: boolean; role?: string }>,
   /** 分析窗口口径：轮数模式下隐藏楼参与分析，也必须参与指纹——否则改隐藏楼
    *  永远不触发重算，报告停在旧结论。缺省 false 维持「只看可见楼」的旧口径
    *  （注入场景文本、选项生成侧的调用零变化）。 */
   includeHidden = false,
+  /** 跳过最新一楼：与 analysisEnd 同口径先截掉最新可见楼及其后的隐藏楼，再按可见性过滤。
+   *  顺序不能反：先过滤再按可见池截断，会把「回复 + 末尾隐藏备注」判成只跳过隐藏备注。 */
+  skipLatest = false,
 ): string {
-  const pool = includeHidden ? messages : messages.filter(m => !m.is_system);
+  const considered = skipLatest ? messages.slice(0, analysisEnd(messages, true)) : messages;
+  const pool = includeHidden ? considered : considered.filter(m => !m.is_system);
   const roleOf = (m: { is_user?: boolean; role?: string }): string => m.role ?? (m.is_user ? 'user' : 'assistant');
   const tailStart = Math.max(0, pool.length - FINGERPRINT_TAIL);
   const early: string[] = [];

@@ -126,6 +126,9 @@ ${KNOWLEDGE_ENTRY_SCHEMA}`;
 export type MergedKnowledgeTaskInput = {
   existingTable: string;
   revision: number;
+  /** 「跳过最新一楼」：合并请求仍会读到最新一楼（同一次请求要出选项），
+   *  必须靠指令把它排除在边界更新之外，否则重 roll 仍会改动补丁。 */
+  skipLatest?: boolean;
 };
 
 /** 合并模式的附加任务：追加在生成请求末尾，替换掉原本「只许 thinking + options」的标签契约。
@@ -134,7 +137,11 @@ export type MergedKnowledgeTaskInput = {
  *  thinking_prompt（思考框架），这里只补生成侧没有的两件事——三态怎么分、补丁长什么样。
  *  写成一整段自然任务而非「附加任务 + 全套规则 + 输出顺序」三段拼接，模型才把它当成
  *  同一件事的两个步骤，而不是两个互不相干的任务。 */
-export function buildMergedKnowledgeTask({ existingTable, revision }: MergedKnowledgeTaskInput): string {
+export function buildMergedKnowledgeTask({
+  existingTable,
+  revision,
+  skipLatest = false,
+}: MergedKnowledgeTaskInput): string {
   return `【本轮的完整任务】
 这次要一并完成两件事：先更新 {{user}} 的知识边界，再依据更新后的边界生成候选。两者是同一次思考的两个步骤，不是两份作业。
 
@@ -145,7 +152,7 @@ export function buildMergedKnowledgeTask({ existingTable, revision }: MergedKnow
 source 记获取方式（witnessed 目击 / heard 听闻 / read 阅读 / inferred 推断 / none 未获取），unknown 只能是 none。basis 一句话点到具体的人、事、物：known 写出处，uncertain 写迹象与缺环，unknown 写材料到哪里为止；不要写「未交代获取过程」这类空话，也不要编造「第 N 条消息」这类位置编号。若上下文里有 <memory_summary> 摘要块，它只用于核对既有条目的出处，不得当作新增条目的依据。
 importance 按「漏掉会不会写出越界或全知的候选」判：会 → high；影响分寸但不破底线 → normal（新条目默认）；设定与场景已明写 → low。档位只决定预算紧张时先保谁，不是剧情重要性。已有表里每条都带 [档位=…]，顺带重估：秘密已揭晓、场景已翻篇就降档，只输出 {"id":"原 id","importance":"…"} 即可。不为常态身份/关系/环境单独建条——生成侧本来就看得到。
 subject 写这条针对谁/哪样东西：角色用正名（不写「她」），地点物品写名称，通用设定写「世界设定」；同一对象全表统一写法。event_time 只在正文明确写了日期/时刻时才填，不要写「某日上午」「下午」「傍晚」这类只有时段没有日期的描述，写了等于编造。
-
+${skipLatest ? '本轮最新一条消息尚未定稿（玩家可能重 roll 改写）：知识边界只依据它之前的内容判定，不要依据它新增或改动条目；它带来的新信息等下一轮定稿后再纳入。' : ''}
 ${existingTable ? `【已有边界表】\n${existingTable}\n\n` : '（这是首次分析，输出完整的表。）\n'}当前修订号=${revision}。只输出真正变化或新增的条目，没有变化就留空数组；标记 [锁定] 的条目完全跳过。条目字段：
 {"id":"改已有条目时沿用原 id，新增省略","topic":"不超过 12 字","subject":"关联对象：角色正名/地点物品名/世界设定","status":"known|uncertain|unknown","source":"witnessed|heard|read|inferred|none","importance":"high|normal|low","aliases":["同一件事的另一种叫法，每个≤12字"],"keywords":["名词性检索词，每个≤12字"],"basis":"判定依据","impact":"对候选的约束，一句话","event_time":"正文写了具体时间才填，否则空串"}
 删除条目写 {"id":"原 id","drop":true,"drop_reason":"原因"}；只有新剧情明确推翻时才 drop，拿不准改成 uncertain。总条目控制在 ${MAX_STORED_ENTRIES} 条以内，重要程度从高到低固定为：未知 > 存疑 > 已知——先补齐未知，再补存疑，最后才是已知；放不下时先丢已知、再丢存疑，未知留到最后。
