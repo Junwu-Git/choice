@@ -24,7 +24,7 @@
     "@types/toastr": "^2.1.44",
     "@typescript-eslint/parser": "^8.76.0",
     "@typescript-eslint/utils": "^8.76.0",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@vitejs/plugin-vue": "^6.1.2",
     "eslint": "^9.39.5",
     "eslint-config-prettier": "^10.2.0",
     "eslint-import-resolver-typescript": "^4.4.6",
@@ -47,7 +47,7 @@
     "vite-plugin-external": "^6.2.2",
     "vitest": "^5.1.2",
     "vue-eslint-parser": "^10.5.1",
-    "vue-tsc": "^3.4.2"
+    "vue-tsc": "^3.4.3"
   },
   "dependencies": {
     "@vueuse/core": "^13.9.0",
@@ -55,7 +55,7 @@
     "pinia": "^3.0.4",
     "sortablejs": "^1.15.7",
     "type-fest": "^4.41.0",
-    "vue": "^3.5.47",
+    "vue": "^3.5.48",
     "zod": "^4.6.7"
   }
 }
